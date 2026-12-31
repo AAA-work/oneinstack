@@ -39,8 +39,77 @@ MySQL84_Fail() {
   return 1
 }
 
+# MySQL 8.4 needs GCC 10+. Use the CentOS 7 SCL toolchain only for this build.
+MySQL84_Enable_Devtoolset() {
+  local repo=/etc/yum.repos.d/CentOS-SCLo-scl-rh.repo
+  local vault='https://vault.centos.org/7.9.2009/sclo/$basearch/rh/'
+  local mirror='https://mirrors.aliyun.com/centos-vault/7.9.2009/sclo/$basearch/rh/'
+  local urls="${vault} ${mirror}"
+  [ "${OUTIP_STATE}" == China ] && urls="${mirror} ${vault}"
+  if ! rpm -q devtoolset-11-gcc devtoolset-11-gcc-c++ devtoolset-11-binutils >/dev/null 2>&1; then
+    [ -f "${repo}" ] || yum -y install centos-release-scl-rh || return 1
+    # Only replace the retired stock mirrorlist. Preserve custom and testing repos.
+    if grep -q '^mirrorlist=http://mirrorlist\.centos\.org/*?.*repo=sclo-rh$' "${repo}"; then
+      sed -i '/^\[centos-sclo-rh\]$/,/^\[/ {
+        s|^mirrorlist=http://mirrorlist\.centos\.org/*?.*repo=sclo-rh$|baseurl='"${urls}"'|
+      }' "${repo}" || return 1
+    fi
+    yum -y install devtoolset-11-gcc devtoolset-11-gcc-c++ devtoolset-11-binutils || return 1
+  fi
+  . /opt/rh/devtoolset-11/enable || return 1
+  [ -x /opt/rh/devtoolset-11/root/usr/bin/gcc ] && [ -x /opt/rh/devtoolset-11/root/usr/bin/g++ ]
+}
+
+MySQL84_Build_Source() (
+  local cmake=cmake jobs=${THREAD} cc=/usr/bin/gcc cxx=/usr/bin/g++
+  local -a build_options=()
+  if [ "${Platform}" == centos ] && [ "${RHEL_ver}" == 7 ] && [ "${ARCH}" == x86_64 ]; then
+    MySQL84_Enable_Devtoolset || {
+      echo "${CFAILURE}MySQL 8.4 source builds on CentOS 7 require Devtoolset 11. Check the SCL repository and packages.${CEND}"
+      return 1
+    }
+    cc=/opt/rh/devtoolset-11/root/usr/bin/gcc
+    cxx=/opt/rh/devtoolset-11/root/usr/bin/g++
+    # Large C++ translation units can exhaust RAM on high-core, low-memory hosts.
+    local max_jobs=$(( ${Mem:-3072} / 3072 ))
+    [ "${max_jobs}" -gt 0 ] || max_jobs=1
+    [ "${jobs}" -le "${max_jobs}" ] || jobs=${max_jobs}
+    build_options=(-DCMAKE_BUILD_TYPE=Release -DWITH_UNIT_TESTS=OFF)
+  fi
+  cd "${oneinstack_dir}/src" || return 1
+  tar xzf "boost_${boostVersion2}.tar.gz" || return $?
+  tar xzf "mysql-${mysql84_ver}.tar.gz" || return $?
+  cd "mysql-${mysql84_ver}" || return 1
+  [ -x /usr/bin/cmake3 ] && cmake=cmake3
+  "${cmake}" . -DCMAKE_INSTALL_PREFIX="${mysql_install_dir}" \
+    -DMYSQL_DATADIR="${mysql_data_dir}" \
+    -DDOWNLOAD_BOOST=1 \
+    -DWITH_BOOST="../boost_${boostVersion2}" \
+    -DFORCE_INSOURCE_BUILD=1 \
+    -DSYSCONFDIR=/etc \
+    -DWITH_INNOBASE_STORAGE_ENGINE=1 \
+    -DWITH_FEDERATED_STORAGE_ENGINE=1 \
+    -DWITH_BLACKHOLE_STORAGE_ENGINE=1 \
+    -DWITH_MYISAM_STORAGE_ENGINE=1 \
+    -DENABLED_LOCAL_INFILE=1 \
+    -DCMAKE_C_COMPILER="${cc}" \
+    -DCMAKE_CXX_COMPILER="${cxx}" \
+    -DDEFAULT_CHARSET=utf8mb4 "${build_options[@]}" || return $?
+  make -j "${jobs}" || return $?
+  make install || return $?
+  [ -x "${mysql_install_dir}/bin/mysqld" ] && [ -x "${mysql_install_dir}/bin/mysql" ] &&
+    [ -f "${mysql_install_dir}/support-files/mysql.server" ] || {
+    echo "${CFAILURE}MySQL 8.4 source install is missing server or client files.${CEND}"
+    return 1
+  }
+)
+
 Install_MySQL84() {
-  pushd ${oneinstack_dir}/src > /dev/null
+  local boostVersion2=${boost_mysql84_ver//./_}
+  if [ "${dbinstallmethod}" == "2" ]; then
+    MySQL84_Build_Source || return $?
+  fi
+  pushd "${oneinstack_dir}/src" > /dev/null || return 1
   id -u mysql >/dev/null 2>&1
   [ $? -ne 0 ] && useradd -M -s /sbin/nologin mysql
 
@@ -51,30 +120,6 @@ Install_MySQL84() {
     tar xJf mysql-${mysql84_ver}-linux-glibc${mysql_glibc}-x86_64.tar.xz
     mv mysql-${mysql84_ver}-linux-glibc${mysql_glibc}-x86_64/* ${mysql_install_dir}
     sed -i "s@/usr/local/mysql@${mysql_install_dir}@g" ${mysql_install_dir}/bin/mysqld_safe
-  elif [ "${dbinstallmethod}" == "2" ]; then
-    boostVersion2=$(echo ${boost_mysql84_ver} | awk -F. '{print $1"_"$2"_"$3}')
-    tar xzf boost_${boostVersion2}.tar.gz
-    tar xzf mysql-${mysql84_ver}.tar.gz
-    pushd mysql-${mysql84_ver}
-    [ -e "/usr/bin/cmake3" ] && CMAKE=cmake3 || CMAKE=cmake
-    $CMAKE . -DCMAKE_INSTALL_PREFIX=${mysql_install_dir} \
-    -DMYSQL_DATADIR=${mysql_data_dir} \
-    -DDOWNLOAD_BOOST=1 \
-    -DWITH_BOOST=../boost_${boostVersion2} \
-    -DFORCE_INSOURCE_BUILD=1 \
-    -DSYSCONFDIR=/etc \
-    -DWITH_INNOBASE_STORAGE_ENGINE=1 \
-    -DWITH_FEDERATED_STORAGE_ENGINE=1 \
-    -DWITH_BLACKHOLE_STORAGE_ENGINE=1 \
-    -DWITH_MYISAM_STORAGE_ENGINE=1 \
-    -DENABLED_LOCAL_INFILE=1 \
-    -DFORCE_INSOURCE_BUILD=1 \
-    -DCMAKE_C_COMPILER=/usr/bin/gcc \
-    -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
-    -DDEFAULT_CHARSET=utf8mb4
-    make -j ${THREAD}
-    make install
-    popd
   fi
 
   if [ -d "${mysql_install_dir}/support-files" ]; then
